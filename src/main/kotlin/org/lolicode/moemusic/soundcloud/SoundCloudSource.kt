@@ -13,11 +13,13 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import org.lolicode.moemusic.api.IdentifierResolutionResult
+import org.lolicode.moemusic.api.IdentifierResolvableMusicSource
 import org.lolicode.moemusic.api.LocalizedText
 import org.lolicode.moemusic.api.MoeMusicUser
 import org.lolicode.moemusic.api.SearchableMusicSource
 import org.lolicode.moemusic.api.SourceException
 import org.lolicode.moemusic.api.SourceFormatException
+import org.lolicode.moemusic.api.SourceRateLimitException
 import org.lolicode.moemusic.api.TrackUnavailableException
 import org.lolicode.moemusic.api.UserResult
 import org.lolicode.moemusic.api.model.ArtistInfo
@@ -46,6 +48,8 @@ private const val MAX_URL_CHARS = 4096
 private const val MAX_QUERY_CHARS = 512
 private const val MAX_METADATA_CHARS = 512
 private const val MAX_DURATION_MS = 7L * 24 * 60 * 60 * 1000
+private const val TRACK_CACHE_MAX_ENTRIES = 256
+private const val TRACK_CACHE_TTL_MS = 15L * 60L * 1000L
 private const val USER_AGENT = "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.6998.166 Safari/537.36"
 private val JSON = Json { ignoreUnknownKeys = true; isLenient = true }
 private val ID_PATTERN = Regex("[0-9]{1,20}")
@@ -237,9 +241,22 @@ private fun SoundCloudParsedTrack.toSelectionEntry(): SelectionEntry =
         }
     }
 
-class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
-    SearchableMusicSource,
-    org.lolicode.moemusic.api.IdentifierResolvableMusicSource {
+class SoundCloudSource internal constructor(
+    initialConfig: SoundCloudConfig,
+    private val textFetcher: ((String) -> String?)?,
+    private val clockMs: () -> Long,
+) : SearchableMusicSource, IdentifierResolvableMusicSource {
+
+    constructor(initialConfig: SoundCloudConfig = SoundCloudConfig()) : this(
+        initialConfig = initialConfig,
+        textFetcher = null,
+        clockMs = System::currentTimeMillis,
+    )
+
+    private data class CachedTrackEntry(
+        val track: SoundCloudParsedTrack,
+        val expiresAtMs: Long,
+    )
 
     private val client = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(10))
@@ -252,12 +269,20 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
     @Volatile
     private var discoveredClientId: String? = initialConfig.clientId.trim().takeIf(String::isNotEmpty)
 
+    private val trackCacheLock = Any()
+    private val trackCache = object : LinkedHashMap<String, CachedTrackEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTrackEntry>?): Boolean =
+            size > TRACK_CACHE_MAX_ENTRIES
+    }
+
     override val id: String = SoundCloudPlugin.SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.soundcloud")
+    override val supportsDeferredMetadataRefresh: Boolean = false
 
     fun updateConfig(config: SoundCloudConfig) {
         this.config = config
         discoveredClientId = config.clientId.trim().takeIf(String::isNotEmpty)
+        synchronized(trackCacheLock) { trackCache.clear() }
     }
 
     override suspend fun search(query: SearchQuery, submitter: MoeMusicUser?): UserResult<SearchResult> {
@@ -281,16 +306,19 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
                     "client_id" to clientId,
                 ))
             }
-            val entries = ((root["collection"] as? JsonArray) ?: JsonArray(emptyList()))
+            val parsedTracks = ((root["collection"] as? JsonArray) ?: JsonArray(emptyList()))
                 .asSequence()
                 .mapNotNull { it.objectValue()?.let(::parseSoundCloudTrack) }
-                .map(SoundCloudParsedTrack::toSelectionEntry)
+                .onEach(::cacheTrack)
                 .toList()
+            val entries = parsedTracks.map(SoundCloudParsedTrack::toSelectionEntry)
             val total = root.longValue("total_results")?.toInt()?.coerceAtLeast(entries.size)
                 ?: entries.size
             UserResult.Success(SearchResult(entries, id, total))
         } catch (e: CancellationException) {
             throw e
+        } catch (_: SourceRateLimitException) {
+            UserResult.Error(rateLimitMessage())
         } catch (_: Exception) {
             UserResult.Error(requestFailedMessage())
         }
@@ -325,10 +353,13 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
             }
             val track = root.takeIf { it.stringValue("kind").equals("track", ignoreCase = true) }
                 ?.let(::parseSoundCloudTrack)
+            track?.also(::cacheTrack)
             track?.let { IdentifierResolutionResult.Resolved(it.toTrackInfo()) }
                 ?: IdentifierResolutionResult.Blocked(trackNotFoundMessage())
         } catch (e: CancellationException) {
             throw e
+        } catch (_: SourceRateLimitException) {
+            IdentifierResolutionResult.Blocked(rateLimitMessage())
         } catch (_: Exception) {
             IdentifierResolutionResult.Blocked(requestFailedMessage())
         }
@@ -343,6 +374,8 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
             throw e
         } catch (_: NotFoundFailure) {
             UserResult.Success(null)
+        } catch (_: SourceRateLimitException) {
+            UserResult.Error(rateLimitMessage())
         } catch (_: Exception) {
             UserResult.Error(requestFailedMessage())
         }
@@ -355,6 +388,8 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
         val parsed = try {
             fetchTrack(id) ?: throw TrackUnavailableException(trackNotFoundMessage())
         } catch (e: TrackUnavailableException) {
+            throw e
+        } catch (e: SourceRateLimitException) {
             throw e
         } catch (e: CancellationException) {
             throw e
@@ -369,6 +404,8 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
         val playbackUrl = try {
             val response = fetchJsonWithClientId { clientId -> withClientId(lookupUrl, clientId) }
             response.stringValue("url")?.takeIf(::isSoundCloudMediaUrl)
+        } catch (e: SourceRateLimitException) {
+            throw e
         } catch (e: CancellationException) {
             throw e
         } catch (_: NotFoundFailure) {
@@ -386,15 +423,37 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
                 ?: IdentifierResolutionResult.Blocked(trackNotFoundMessage())
         } catch (e: CancellationException) {
             throw e
+        } catch (_: SourceRateLimitException) {
+            IdentifierResolutionResult.Blocked(rateLimitMessage())
         } catch (_: Exception) {
             IdentifierResolutionResult.Blocked(requestFailedMessage())
         }
 
     private suspend fun fetchTrack(trackId: String): SoundCloudParsedTrack? {
+        getCachedTrack(trackId)?.let { return it }
         val root = fetchJsonWithClientId { clientId ->
             apiUrl("/tracks/" + trackId, mapOf("client_id" to clientId))
         }
-        return parseSoundCloudTrack(root, trackId)
+        return parseSoundCloudTrack(root, trackId)?.also(::cacheTrack)
+    }
+
+    private fun getCachedTrack(trackId: String): SoundCloudParsedTrack? {
+        val now = clockMs()
+        synchronized(trackCacheLock) {
+            val cached = trackCache[trackId] ?: return null
+            if (now >= cached.expiresAtMs) {
+                trackCache.remove(trackId)
+                return null
+            }
+            return cached.track
+        }
+    }
+
+    private fun cacheTrack(track: SoundCloudParsedTrack) {
+        val expiresAtMs = clockMs() + TRACK_CACHE_TTL_MS
+        synchronized(trackCacheLock) {
+            trackCache[track.id] = CachedTrackEntry(track, expiresAtMs)
+        }
     }
 
     private suspend fun fetchJsonWithClientId(url: (String) -> String): JsonObject {
@@ -410,7 +469,7 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
     }
 
     private suspend fun fetchJson(url: String): JsonObject {
-        val body = withContext(Dispatchers.IO) { requestText(url) }
+        val body = withContext(Dispatchers.IO) { (textFetcher ?: ::requestText)(url) }
             ?: throw NotFoundFailure()
         if (!hasSafeJsonNesting(body)) throw SourceFormatException()
         return runCatching { JSON.parseToJsonElement(body).jsonObject }
@@ -472,6 +531,10 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
             response.body().close()
             return null
         }
+        if (response.statusCode() == 429) {
+            response.body().close()
+            throw SourceRateLimitException()
+        }
         if (response.statusCode() !in 200..299) {
             response.body().close()
             throw FetchFailure("SoundCloud returned HTTP " + response.statusCode(), statusCode = response.statusCode())
@@ -506,4 +569,6 @@ class SoundCloudSource(initialConfig: SoundCloudConfig = SoundCloudConfig()) :
     private fun unsupportedLinkMessage(): LocalizedText = LocalizedText.key("error.soundcloud.unsupported_link")
 
     private fun requestFailedMessage(): LocalizedText = LocalizedText.key("error.soundcloud.request_failed")
+
+    private fun rateLimitMessage(): LocalizedText = LocalizedText.key("error.moemusic.source.rate_limit")
 }
