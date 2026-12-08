@@ -278,6 +278,7 @@ class SoundCloudSource internal constructor(
     override val id: String = SoundCloudPlugin.SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.soundcloud")
     override val supportsDeferredMetadataRefresh: Boolean = false
+    override val supportsAutoplay: Boolean = false
 
     fun updateConfig(config: SoundCloudConfig) {
         this.config = config
@@ -385,36 +386,57 @@ class SoundCloudSource internal constructor(
         if (!config.enabled) throw TrackUnavailableException(disabledMessage())
         val id = parseTrackId(track.id) ?: throw SourceFormatException()
 
-        val parsed = try {
-            fetchTrack(id) ?: throw TrackUnavailableException(trackNotFoundMessage())
-        } catch (e: TrackUnavailableException) {
-            throw e
-        } catch (e: SourceRateLimitException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw SourceException(requestFailedMessage(), e)
-        }
-
+        val cached = getCachedTrack(id)
+        val parsed = cached ?: fetchTrackOrThrow(id)
         if (parsed.blocked) throw TrackUnavailableException(LocalizedText.key("error.soundcloud.blocked"))
         val lookupUrl = parsed.progressiveLookupUrl
             ?: throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
 
         val playbackUrl = try {
-            val response = fetchJsonWithClientId { clientId -> withClientId(lookupUrl, clientId) }
-            response.stringValue("url")?.takeIf(::isSoundCloudMediaUrl)
-        } catch (e: SourceRateLimitException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
+            resolveProgressiveUrl(lookupUrl)
         } catch (_: NotFoundFailure) {
-            null
-        } catch (e: Exception) {
-            throw SourceException(requestFailedMessage(), e)
+            evictCachedTrack(id)
+            if (cached != null) {
+                val refreshed = fetchTrackOrThrow(id)
+                if (refreshed.blocked) throw TrackUnavailableException(LocalizedText.key("error.soundcloud.blocked"))
+                val refreshedLookupUrl = refreshed.progressiveLookupUrl
+                    ?: throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
+                try {
+                    resolveProgressiveUrl(refreshedLookupUrl)
+                } catch (_: NotFoundFailure) {
+                    null
+                }
+            } else {
+                null
+            }
         } ?: throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
 
         return PlaybackResolution(PlaybackResource(playbackUrl))
+    }
+
+    private suspend fun fetchTrackOrThrow(id: String): SoundCloudParsedTrack = try {
+        fetchTrack(id) ?: throw TrackUnavailableException(trackNotFoundMessage())
+    } catch (e: TrackUnavailableException) {
+        throw e
+    } catch (e: SourceRateLimitException) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw SourceException(requestFailedMessage(), e)
+    }
+
+    private suspend fun resolveProgressiveUrl(lookupUrl: String): String? = try {
+        val response = fetchJsonWithClientId { clientId -> withClientId(lookupUrl, clientId) }
+        response.stringValue("url")?.takeIf(::isSoundCloudMediaUrl)
+    } catch (e: NotFoundFailure) {
+        throw e
+    } catch (e: SourceRateLimitException) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw SourceException(requestFailedMessage(), e)
     }
 
     private suspend fun resolveById(trackId: String): IdentifierResolutionResult =
@@ -453,6 +475,12 @@ class SoundCloudSource internal constructor(
         val expiresAtMs = clockMs() + TRACK_CACHE_TTL_MS
         synchronized(trackCacheLock) {
             trackCache[track.id] = CachedTrackEntry(track, expiresAtMs)
+        }
+    }
+
+    private fun evictCachedTrack(trackId: String) {
+        synchronized(trackCacheLock) {
+            trackCache.remove(trackId)
         }
     }
 

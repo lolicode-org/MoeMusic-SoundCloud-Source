@@ -99,6 +99,7 @@ class SoundCloudSourceTest {
         )
 
         assertFalse(source.supportsDeferredMetadataRefresh)
+        assertFalse(source.supportsAutoplay)
         val resolved = assertIs<IdentifierResolutionResult.Resolved>(
             source.resolveIdentifier("https://soundcloud.com/artist/track-name", null)
         )
@@ -122,5 +123,39 @@ class SoundCloudSourceTest {
         }
         assertFailsWith<SourceRateLimitException> { source.resolve(track, null) }
         Unit
+    }
+
+    @Test
+    fun evictsStaleCachedTrackAndRetriesOnProgressiveLookupNotFound(): Unit = runBlocking {
+        val trackFetchCalls = AtomicInteger(0)
+        val now = AtomicLong(1_700_000_000_000L)
+        val source = SoundCloudSource(
+            initialConfig = SoundCloudConfig(enabled = true, clientId = "testclientid123"),
+            textFetcher = { url ->
+                when {
+                    url.contains("/resolve?") -> {
+                        trackFetchCalls.incrementAndGet()
+                        """{"kind":"track","id":123,"title":"Track","duration":120000,"user":{"username":"Artist"},"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/stale","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}]}}"""
+                    }
+                    url.contains("/tracks/123") -> {
+                        trackFetchCalls.incrementAndGet()
+                        """{"kind":"track","id":123,"title":"Track","duration":120000,"user":{"username":"Artist"},"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/fresh","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}]}}"""
+                    }
+                    url.contains("/media/stale") -> null
+                    url.contains("/media/fresh") -> """{"url":"https://cf-media.sndcdn.com/fresh.mp3"}"""
+                    else -> null
+                }
+            },
+            clockMs = { now.get() },
+        )
+
+        val resolved = assertIs<IdentifierResolutionResult.Resolved>(
+            source.resolveIdentifier("https://soundcloud.com/artist/track-name", null)
+        )
+        assertEquals(1, trackFetchCalls.get())
+
+        val playback = source.resolve(resolved.track, null)
+        assertEquals(2, trackFetchCalls.get(), "404 on cached lookup URL must evict cache and refetch track metadata once")
+        assertEquals("https://cf-media.sndcdn.com/fresh.mp3", playback.playback.url)
     }
 }
