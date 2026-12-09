@@ -39,6 +39,7 @@ import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Duration
+import java.util.concurrent.atomic.AtomicLong
 
 private const val SOUND_CLOUD_PREFIX = "soundcloud:"
 private const val API_BASE = "https://api-v2.soundcloud.com"
@@ -92,9 +93,11 @@ internal data class SoundCloudParsedTrack(
     val blocked: Boolean,
 )
 
-private class NotFoundFailure : IOException()
+private val STALE_LOOKUP_STATUS_CODES = setOf(401, 403, 410)
 
-private class FetchFailure(
+internal class NotFoundFailure : IOException()
+
+internal class FetchFailure(
     message: String,
     cause: Throwable? = null,
     val statusCode: Int? = null,
@@ -269,8 +272,9 @@ class SoundCloudSource internal constructor(
     @Volatile
     private var discoveredClientId: String? = initialConfig.clientId.trim().takeIf(String::isNotEmpty)
 
+    private val configGeneration = AtomicLong(0L)
     private val trackCacheLock = Any()
-    private val trackCache = object : LinkedHashMap<String, CachedTrackEntry>(64, 0.75f, true) {
+    private val trackCache = object : LinkedHashMap<String, CachedTrackEntry>(64, 0.75f, false) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTrackEntry>?): Boolean =
             size > TRACK_CACHE_MAX_ENTRIES
     }
@@ -281,9 +285,12 @@ class SoundCloudSource internal constructor(
     override val supportsAutoplay: Boolean = false
 
     fun updateConfig(config: SoundCloudConfig) {
-        this.config = config
-        discoveredClientId = config.clientId.trim().takeIf(String::isNotEmpty)
-        synchronized(trackCacheLock) { trackCache.clear() }
+        synchronized(trackCacheLock) {
+            configGeneration.incrementAndGet()
+            this.config = config
+            discoveredClientId = config.clientId.trim().takeIf(String::isNotEmpty)
+            trackCache.clear()
+        }
     }
 
     override suspend fun search(query: SearchQuery, submitter: MoeMusicUser?): UserResult<SearchResult> {
@@ -296,6 +303,7 @@ class SoundCloudSource internal constructor(
             return UserResult.Error(invalidQueryMessage())
         }
 
+        val generation = configGeneration.get()
         return try {
             val limit = (query.limit.takeIf { it > 0 } ?: 20).coerceIn(1, 50)
             val offset = query.offset.coerceAtLeast(0)
@@ -310,7 +318,11 @@ class SoundCloudSource internal constructor(
             val parsedTracks = ((root["collection"] as? JsonArray) ?: JsonArray(emptyList()))
                 .asSequence()
                 .mapNotNull { it.objectValue()?.let(::parseSoundCloudTrack) }
-                .onEach(::cacheTrack)
+                .onEach { track ->
+                    if (!track.blocked && track.progressiveLookupUrl != null) {
+                        cacheTrack(track, generation)
+                    }
+                }
                 .toList()
             val entries = parsedTracks.map(SoundCloudParsedTrack::toSelectionEntry)
             val total = root.longValue("total_results")?.toInt()?.coerceAtLeast(entries.size)
@@ -329,36 +341,49 @@ class SoundCloudSource internal constructor(
         identifier: String,
         submitter: MoeMusicUser?,
     ): IdentifierResolutionResult {
-        if (!config.enabled) return IdentifierResolutionResult.Blocked(disabledMessage())
-
         val input = identifier.trim()
-        if (input.length > MAX_INPUT_CHARS) {
-            return IdentifierResolutionResult.Blocked(invalidTrackIdMessage())
-        }
         if (input.startsWith(SOUND_CLOUD_PREFIX)) {
+            if (!config.enabled) return IdentifierResolutionResult.Blocked(disabledMessage())
+            if (input.length > MAX_INPUT_CHARS) {
+                return IdentifierResolutionResult.Blocked(invalidTrackIdMessage())
+            }
             val trackId = parseTrackId(input.removePrefix(SOUND_CLOUD_PREFIX))
                 ?: return IdentifierResolutionResult.Blocked(invalidTrackIdMessage())
             return resolveById(trackId)
         }
 
-        val url = parseSoundCloudTrackUrl(input)
-            ?: return if (isOwnedSoundCloudUrl(input)) {
-                IdentifierResolutionResult.Blocked(unsupportedLinkMessage())
+        if (input.length > MAX_INPUT_CHARS) {
+            return if (isOwnedSoundCloudUrl(input.take(MAX_INPUT_CHARS))) {
+                IdentifierResolutionResult.Blocked(if (config.enabled) invalidTrackIdMessage() else disabledMessage())
             } else {
                 IdentifierResolutionResult.Pass
             }
+        }
 
+        val url = parseSoundCloudTrackUrl(input)
+        if (url == null) {
+            return if (isOwnedSoundCloudUrl(input)) {
+                IdentifierResolutionResult.Blocked(if (config.enabled) unsupportedLinkMessage() else disabledMessage())
+            } else {
+                IdentifierResolutionResult.Pass
+            }
+        }
+        if (!config.enabled) return IdentifierResolutionResult.Blocked(disabledMessage())
+
+        val generation = configGeneration.get()
         return try {
             val root = fetchJsonWithClientId { clientId ->
                 apiUrl("/resolve", mapOf("url" to url, "client_id" to clientId))
             }
             val track = root.takeIf { it.stringValue("kind").equals("track", ignoreCase = true) }
                 ?.let(::parseSoundCloudTrack)
-            track?.also(::cacheTrack)
+            track?.also { cacheTrack(it, generation) }
             track?.let { IdentifierResolutionResult.Resolved(it.toTrackInfo()) }
                 ?: IdentifierResolutionResult.Blocked(trackNotFoundMessage())
         } catch (e: CancellationException) {
             throw e
+        } catch (_: NotFoundFailure) {
+            IdentifierResolutionResult.Blocked(trackNotFoundMessage())
         } catch (_: SourceRateLimitException) {
             IdentifierResolutionResult.Blocked(rateLimitMessage())
         } catch (_: Exception) {
@@ -392,30 +417,64 @@ class SoundCloudSource internal constructor(
         val lookupUrl = parsed.progressiveLookupUrl
             ?: throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
 
-        val playbackUrl = try {
+        var firstAttemptFailure: Throwable? = null
+        val firstUrl = try {
             resolveProgressiveUrl(lookupUrl)
-        } catch (_: NotFoundFailure) {
-            evictCachedTrack(id)
-            if (cached != null) {
-                val refreshed = fetchTrackOrThrow(id)
-                if (refreshed.blocked) throw TrackUnavailableException(LocalizedText.key("error.soundcloud.blocked"))
-                val refreshedLookupUrl = refreshed.progressiveLookupUrl
-                    ?: throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
-                try {
-                    resolveProgressiveUrl(refreshedLookupUrl)
-                } catch (_: NotFoundFailure) {
-                    null
-                }
-            } else {
-                null
+        } catch (e: NotFoundFailure) {
+            firstAttemptFailure = e
+            null
+        } catch (e: FetchFailure) {
+            if (e.statusCode !in STALE_LOOKUP_STATUS_CODES) {
+                throw SourceException(requestFailedMessage(), e)
             }
-        } ?: throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
+            firstAttemptFailure = e
+            null
+        }
 
-        return PlaybackResolution(PlaybackResource(playbackUrl))
+        if (firstUrl != null) {
+            return PlaybackResolution(PlaybackResource(firstUrl))
+        }
+
+        evictCachedTrack(id, parsed)
+        if (cached == null) {
+            when (firstAttemptFailure) {
+                is FetchFailure -> throw SourceException(requestFailedMessage(), firstAttemptFailure)
+                else -> throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
+            }
+        }
+
+        val refreshed = fetchTrackOrThrow(id, bypassCache = true)
+        if (refreshed.blocked) {
+            evictCachedTrack(id, refreshed)
+            throw TrackUnavailableException(LocalizedText.key("error.soundcloud.blocked"))
+        }
+        val refreshedLookupUrl = refreshed.progressiveLookupUrl ?: run {
+            evictCachedTrack(id, refreshed)
+            throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
+        }
+
+        val refreshedUrl = try {
+            resolveProgressiveUrl(refreshedLookupUrl)
+        } catch (_: NotFoundFailure) {
+            evictCachedTrack(id, refreshed)
+            throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
+        } catch (e: FetchFailure) {
+            if (e.statusCode in STALE_LOOKUP_STATUS_CODES) {
+                evictCachedTrack(id, refreshed)
+            }
+            throw SourceException(requestFailedMessage(), e)
+        }
+        if (refreshedUrl == null) {
+            evictCachedTrack(id, refreshed)
+            throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
+        }
+        return PlaybackResolution(PlaybackResource(refreshedUrl))
     }
 
-    private suspend fun fetchTrackOrThrow(id: String): SoundCloudParsedTrack = try {
-        fetchTrack(id) ?: throw TrackUnavailableException(trackNotFoundMessage())
+    private suspend fun fetchTrackOrThrow(id: String, bypassCache: Boolean = false): SoundCloudParsedTrack = try {
+        fetchTrack(id, bypassCache = bypassCache) ?: throw TrackUnavailableException(trackNotFoundMessage())
+    } catch (_: NotFoundFailure) {
+        throw TrackUnavailableException(trackNotFoundMessage())
     } catch (e: TrackUnavailableException) {
         throw e
     } catch (e: SourceRateLimitException) {
@@ -431,6 +490,8 @@ class SoundCloudSource internal constructor(
         response.stringValue("url")?.takeIf(::isSoundCloudMediaUrl)
     } catch (e: NotFoundFailure) {
         throw e
+    } catch (e: FetchFailure) {
+        throw e
     } catch (e: SourceRateLimitException) {
         throw e
     } catch (e: CancellationException) {
@@ -445,18 +506,28 @@ class SoundCloudSource internal constructor(
                 ?: IdentifierResolutionResult.Blocked(trackNotFoundMessage())
         } catch (e: CancellationException) {
             throw e
+        } catch (_: NotFoundFailure) {
+            IdentifierResolutionResult.Blocked(trackNotFoundMessage())
         } catch (_: SourceRateLimitException) {
             IdentifierResolutionResult.Blocked(rateLimitMessage())
         } catch (_: Exception) {
             IdentifierResolutionResult.Blocked(requestFailedMessage())
         }
 
-    private suspend fun fetchTrack(trackId: String): SoundCloudParsedTrack? {
-        getCachedTrack(trackId)?.let { return it }
-        val root = fetchJsonWithClientId { clientId ->
-            apiUrl("/tracks/" + trackId, mapOf("client_id" to clientId))
+    private suspend fun fetchTrack(trackId: String, bypassCache: Boolean = false): SoundCloudParsedTrack? {
+        val generation = configGeneration.get()
+        if (!bypassCache) {
+            getCachedTrack(trackId)?.let { return it }
         }
-        return parseSoundCloudTrack(root, trackId)?.also(::cacheTrack)
+        val root = try {
+            fetchJsonWithClientId { clientId ->
+                apiUrl("/tracks/" + trackId, mapOf("client_id" to clientId))
+            }
+        } catch (e: NotFoundFailure) {
+            evictCachedTrackByGeneration(trackId, generation)
+            throw e
+        }
+        return parseSoundCloudTrack(root, trackId)?.also { cacheTrack(it, generation) }
     }
 
     private fun getCachedTrack(trackId: String): SoundCloudParsedTrack? {
@@ -467,30 +538,49 @@ class SoundCloudSource internal constructor(
                 trackCache.remove(trackId)
                 return null
             }
+            trackCache.remove(trackId)
+            trackCache[trackId] = cached
             return cached.track
         }
     }
 
-    private fun cacheTrack(track: SoundCloudParsedTrack) {
+    private fun cacheTrack(track: SoundCloudParsedTrack, generation: Long) {
         val expiresAtMs = clockMs() + TRACK_CACHE_TTL_MS
         synchronized(trackCacheLock) {
-            trackCache[track.id] = CachedTrackEntry(track, expiresAtMs)
+            if (configGeneration.get() == generation) {
+                trackCache[track.id] = CachedTrackEntry(track, expiresAtMs)
+            }
         }
     }
 
-    private fun evictCachedTrack(trackId: String) {
+    private fun evictCachedTrack(trackId: String, expected: SoundCloudParsedTrack) {
         synchronized(trackCacheLock) {
-            trackCache.remove(trackId)
+            if (trackCache[trackId]?.track == expected) {
+                trackCache.remove(trackId)
+            }
+        }
+    }
+
+    private fun evictCachedTrackByGeneration(trackId: String, generation: Long) {
+        synchronized(trackCacheLock) {
+            if (configGeneration.get() == generation) {
+                trackCache.remove(trackId)
+            }
         }
     }
 
     private suspend fun fetchJsonWithClientId(url: (String) -> String): JsonObject {
         repeat(2) { attempt ->
+            val generation = configGeneration.get()
             try {
                 return fetchJson(url(clientId()))
             } catch (e: FetchFailure) {
                 if (attempt != 0 || config.clientId.isNotBlank() || e.statusCode !in setOf(401, 403)) throw e
-                discoveredClientId = null
+                synchronized(trackCacheLock) {
+                    if (configGeneration.get() == generation && config.clientId.isBlank()) {
+                        discoveredClientId = null
+                    }
+                }
             }
         }
         throw FetchFailure("SoundCloud client id refresh failed")
@@ -505,6 +595,7 @@ class SoundCloudSource internal constructor(
     }
 
     private suspend fun clientId(): String {
+        val generation = configGeneration.get()
         val configured = config.clientId.trim()
         if (configured.isNotEmpty()) return configured
         discoveredClientId?.let { return it }
@@ -522,7 +613,11 @@ class SoundCloudSource internal constructor(
                 .firstOrNull()
                 ?: throw FetchFailure("SoundCloud client id not found")
         }
-        discoveredClientId = discovered
+        synchronized(trackCacheLock) {
+            if (configGeneration.get() == generation && config.clientId.isBlank()) {
+                discoveredClientId = discovered
+            }
+        }
         return discovered
     }
 

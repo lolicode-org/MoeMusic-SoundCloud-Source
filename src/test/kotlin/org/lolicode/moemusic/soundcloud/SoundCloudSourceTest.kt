@@ -1,11 +1,19 @@
 package org.lolicode.moemusic.soundcloud
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.lolicode.moemusic.api.IdentifierResolutionResult
+import org.lolicode.moemusic.api.LocalizedText
 import org.lolicode.moemusic.api.SourceRateLimitException
+import org.lolicode.moemusic.api.TrackUnavailableException
+import org.lolicode.moemusic.api.UserResult
+import org.lolicode.moemusic.api.model.SearchQuery
 import org.lolicode.moemusic.api.model.TrackInfo
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
@@ -14,6 +22,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class SoundCloudSourceTest {
     @Test
@@ -157,5 +166,150 @@ class SoundCloudSourceTest {
         val playback = source.resolve(resolved.track, null)
         assertEquals(2, trackFetchCalls.get(), "404 on cached lookup URL must evict cache and refetch track metadata once")
         assertEquals("https://cf-media.sndcdn.com/fresh.mp3", playback.playback.url)
+    }
+
+    @Test
+    fun disabledSourcePassesForeignUrlsAndBlocksOwnedIdentifiers(): Unit = runBlocking {
+        val source = SoundCloudSource(
+            initialConfig = SoundCloudConfig(enabled = false, clientId = "testclientid123"),
+            textFetcher = { error("disabled source must not fetch") },
+            clockMs = { 1_700_000_000_000L },
+        )
+
+        assertEquals(IdentifierResolutionResult.Pass, source.resolveIdentifier("https://example.com/artist/track", null))
+        assertEquals(
+            IdentifierResolutionResult.Blocked(LocalizedText.key("error.soundcloud.disabled")),
+            source.resolveIdentifier("soundcloud:123", null),
+        )
+        assertEquals(
+            IdentifierResolutionResult.Blocked(LocalizedText.key("error.soundcloud.disabled")),
+            source.resolveIdentifier("https://soundcloud.com/artist/track-name", null),
+        )
+        assertEquals(
+            IdentifierResolutionResult.Blocked(LocalizedText.key("error.soundcloud.disabled")),
+            source.resolveIdentifier("https://soundcloud.com/artist/likes", null),
+        )
+    }
+
+    @Test
+    fun notFoundMapsToTrackNotFoundAcrossResolveAndResolveIdentifier(): Unit = runBlocking {
+        val source = SoundCloudSource(
+            initialConfig = SoundCloudConfig(enabled = true, clientId = "testclientid123"),
+            textFetcher = { null },
+            clockMs = { 1_700_000_000_000L },
+        )
+
+        val byUrl = assertIs<IdentifierResolutionResult.Blocked>(
+            source.resolveIdentifier("https://soundcloud.com/artist/missing", null)
+        )
+        assertEquals(LocalizedText.key("error.soundcloud.track_not_found"), byUrl.message)
+
+        val byId = assertIs<IdentifierResolutionResult.Blocked>(
+            source.resolveIdentifier("soundcloud:999", null)
+        )
+        assertEquals(LocalizedText.key("error.soundcloud.track_not_found"), byId.message)
+
+        val track = TrackInfo("999", "Missing", emptyList(), 60_000L) { sourceId = SoundCloudPlugin.SOURCE_ID }
+        val ex = assertFailsWith<TrackUnavailableException> { source.resolve(track, null) }
+        assertEquals(LocalizedText.key("error.soundcloud.track_not_found"), ex.userMessage)
+    }
+
+    @Test
+    fun evictsAndRetriesOnHttp403AndNullMediaUrlLookup(): Unit = runBlocking {
+        val trackFetches = AtomicInteger(0)
+        val source = SoundCloudSource(
+            initialConfig = SoundCloudConfig(enabled = true, clientId = "testclientid123"),
+            textFetcher = { url ->
+                when {
+                    url.contains("/resolve?") -> {
+                        trackFetches.incrementAndGet()
+                        """{"kind":"track","id":123,"title":"Track","duration":120000,"user":{"username":"Artist"},"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/forbidden","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}]}}"""
+                    }
+                    url.contains("/tracks/123") -> {
+                        val n = trackFetches.incrementAndGet()
+                        if (n == 2) {
+                            """{"kind":"track","id":123,"title":"Track","duration":120000,"user":{"username":"Artist"},"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/empty","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}]}}"""
+                        } else {
+                            """{"kind":"track","id":123,"title":"Track","duration":120000,"user":{"username":"Artist"},"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/ok","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}]}}"""
+                        }
+                    }
+                    url.contains("/media/forbidden") -> throw FetchFailure("HTTP 403", statusCode = 403)
+                    url.contains("/media/empty") -> """{}"""
+                    url.contains("/media/ok") -> """{"url":"https://cf-media.sndcdn.com/ok.mp3"}"""
+                    else -> null
+                }
+            },
+            clockMs = { 1_700_000_000_000L },
+        )
+
+        val resolved = assertIs<IdentifierResolutionResult.Resolved>(
+            source.resolveIdentifier("https://soundcloud.com/artist/track-name", null)
+        )
+        // First resolve hits 403 on cached lookup -> retries -> gets empty media url -> evicts and throws.
+        assertFailsWith<TrackUnavailableException> { source.resolve(resolved.track, null) }
+        assertEquals(2, trackFetches.get())
+
+        // Because retry failure also evicted the cache, next resolve fetches fresh metadata and succeeds.
+        val recovered = source.resolve(resolved.track, null)
+        assertEquals(3, trackFetches.get())
+        assertEquals("https://cf-media.sndcdn.com/ok.mp3", recovered.playback.url)
+    }
+
+    @Test
+    fun searchOnlyCachesPlayableTracksAndUpdateConfigGuardsStaleWrites(): Unit = runBlocking {
+        val trackFetchCalls = AtomicInteger(0)
+        val source = SoundCloudSource(
+            initialConfig = SoundCloudConfig(enabled = true, clientId = "testclientid123"),
+            textFetcher = { url ->
+                when {
+                    url.contains("/search/tracks") -> """{"total_results":2,"collection":[
+                        {"kind":"track","id":10,"title":"Playable","duration":120000,"user":{"username":"A"},"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/10","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}]}},
+                        {"kind":"track","id":11,"title":"Blocked","duration":120000,"policy":"BLOCK","user":{"username":"B"},"media":{"transcodings":[]}}
+                    ]}"""
+                    url.contains("/tracks/10") -> {
+                        trackFetchCalls.incrementAndGet()
+                        """{"kind":"track","id":10,"title":"Playable","duration":120000,"user":{"username":"A"},"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/10","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}]}}"""
+                    }
+                    url.contains("/tracks/11") -> {
+                        trackFetchCalls.incrementAndGet()
+                        """{"kind":"track","id":11,"title":"Blocked","duration":120000,"policy":"BLOCK","user":{"username":"B"},"media":{"transcodings":[]}}"""
+                    }
+                    else -> null
+                }
+            },
+            clockMs = { 1_700_000_000_000L },
+        )
+
+        assertIs<UserResult.Success<*>>(source.search(SearchQuery("test"), null))
+        assertIs<UserResult.Success<*>>(source.getTrackInfo("10", null))
+        assertEquals(0, trackFetchCalls.get(), "playable search result should be cached")
+        assertIs<UserResult.Success<*>>(source.getTrackInfo("11", null))
+        assertEquals(1, trackFetchCalls.get(), "blocked search result must not be cached")
+
+        // Verify configGeneration prevents stale pre-update fetches from writing back into cache.
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val staleFetches = AtomicInteger(0)
+        val guardedSource = SoundCloudSource(
+            initialConfig = SoundCloudConfig(enabled = true, clientId = "testclientid123"),
+            textFetcher = {
+                val n = staleFetches.incrementAndGet()
+                if (n == 1) {
+                    started.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                """{"kind":"track","id":55,"title":"Track","duration":120000,"user":{"username":"A"},"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/55","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}]}}"""
+            },
+            clockMs = { 1_700_000_000_000L },
+        )
+
+        val inFlight = async(Dispatchers.Default) { guardedSource.getTrackInfo("55", null) }
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        guardedSource.updateConfig(SoundCloudConfig(enabled = true, clientId = "testclientid123"))
+        release.countDown()
+        inFlight.await()
+
+        assertIs<UserResult.Success<*>>(guardedSource.getTrackInfo("55", null))
+        assertEquals(2, staleFetches.get(), "stale in-flight fetch must not populate cache after updateConfig")
     }
 }
