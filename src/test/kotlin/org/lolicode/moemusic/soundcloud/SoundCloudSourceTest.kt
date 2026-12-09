@@ -312,4 +312,48 @@ class SoundCloudSourceTest {
         assertIs<UserResult.Success<*>>(guardedSource.getTrackInfo("55", null))
         assertEquals(2, staleFetches.get(), "stale in-flight fetch must not populate cache after updateConfig")
     }
+
+    @Test
+    fun forwardsTrackAuthorizationAndCoalescesConcurrentClientIdDiscovery(): Unit = runBlocking {
+        val homepageCalls = AtomicInteger(0)
+        val capturedLookupUrls = mutableListOf<String>()
+        val discoveryStarted = CountDownLatch(1)
+        val allowDiscoveryFinish = CountDownLatch(1)
+        val source = SoundCloudSource(
+            initialConfig = SoundCloudConfig(enabled = true, clientId = ""),
+            textFetcher = { url ->
+                when {
+                    url == "https://soundcloud.com" -> {
+                        homepageCalls.incrementAndGet()
+                        discoveryStarted.countDown()
+                        allowDiscoveryFinish.await(5, TimeUnit.SECONDS)
+                        """<script src="https://a-v2.sndcdn.com/assets/app.js"></script>"""
+                    }
+                    url == "https://a-v2.sndcdn.com/assets/app.js" -> """client_id:"discovered_client_id_123456""""
+                    url.contains("/tracks/77") -> """{"kind":"track","id":77,"title":"Auth Track","duration":120000,"track_authorization":"jwt-auth-token-99","user":{"username":"A"},"media":{"transcodings":[{"url":"https://api-v2.soundcloud.com/media/77","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}]}}"""
+                    url.contains("/media/77") -> {
+                        synchronized(capturedLookupUrls) { capturedLookupUrls += url }
+                        """{"url":"https://cf-media.sndcdn.com/77.mp3"}"""
+                    }
+                    else -> null
+                }
+            },
+            clockMs = { 1_700_000_000_000L },
+        )
+
+        val job1 = async(Dispatchers.Default) { source.getTrackInfo("77", null) }
+        assertTrue(discoveryStarted.await(5, TimeUnit.SECONDS))
+        val job2 = async(Dispatchers.Default) { source.getTrackInfo("77", null) }
+        Thread.sleep(50)
+        allowDiscoveryFinish.countDown()
+        val res1 = assertIs<UserResult.Success<TrackInfo?>>(job1.await())
+        assertIs<UserResult.Success<TrackInfo?>>(job2.await())
+        assertEquals(1, homepageCalls.get(), "concurrent callers must share a single client_id discovery")
+
+        val playback = source.resolve(requireNotNull(res1.value), null)
+        assertEquals("https://cf-media.sndcdn.com/77.mp3", playback.playback.url)
+        val lookupUrl = capturedLookupUrls.single()
+        assertTrue(lookupUrl.contains("client_id=discovered_client_id_123456"))
+        assertTrue(lookupUrl.contains("track_authorization=jwt-auth-token-99"))
+    }
 }

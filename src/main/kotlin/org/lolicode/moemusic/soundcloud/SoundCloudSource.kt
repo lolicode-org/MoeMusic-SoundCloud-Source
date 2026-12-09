@@ -2,6 +2,8 @@ package org.lolicode.moemusic.soundcloud
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -91,6 +93,7 @@ internal data class SoundCloudParsedTrack(
     val album: String?,
     val progressiveLookupUrl: String?,
     val blocked: Boolean,
+    val trackAuthorization: String? = null,
 )
 
 private val STALE_LOOKUP_STATUS_CODES = setOf(401, 403, 410)
@@ -208,6 +211,7 @@ internal fun parseSoundCloudTrack(
     val album = data.objectValue("publisher_metadata")?.metadataValue("album_title")
     val progressiveLookupUrl = data.progressiveLookupUrl()
     val policy = data.stringValue("policy")
+    val trackAuthorization = data.stringValue("track_authorization")?.takeIf { it.length <= MAX_METADATA_CHARS }
     return SoundCloudParsedTrack(
         id = id,
         title = title,
@@ -217,6 +221,7 @@ internal fun parseSoundCloudTrack(
         album = album,
         progressiveLookupUrl = progressiveLookupUrl,
         blocked = policy.equals("BLOCK", ignoreCase = true) || policy.equals("SNIP", ignoreCase = true),
+        trackAuthorization = trackAuthorization,
     )
 }
 
@@ -272,6 +277,7 @@ class SoundCloudSource internal constructor(
     @Volatile
     private var discoveredClientId: String? = initialConfig.clientId.trim().takeIf(String::isNotEmpty)
 
+    private val clientIdMutex = Mutex()
     private val configGeneration = AtomicLong(0L)
     private val trackCacheLock = Any()
     private val trackCache = object : LinkedHashMap<String, CachedTrackEntry>(64, 0.75f, false) {
@@ -419,7 +425,7 @@ class SoundCloudSource internal constructor(
 
         var firstAttemptFailure: Throwable? = null
         val firstUrl = try {
-            resolveProgressiveUrl(lookupUrl)
+            resolveProgressiveUrl(lookupUrl, parsed.trackAuthorization)
         } catch (e: NotFoundFailure) {
             firstAttemptFailure = e
             null
@@ -454,7 +460,7 @@ class SoundCloudSource internal constructor(
         }
 
         val refreshedUrl = try {
-            resolveProgressiveUrl(refreshedLookupUrl)
+            resolveProgressiveUrl(refreshedLookupUrl, refreshed.trackAuthorization)
         } catch (_: NotFoundFailure) {
             evictCachedTrack(id, refreshed)
             throw TrackUnavailableException(LocalizedText.key("error.soundcloud.no_progressive"))
@@ -485,8 +491,11 @@ class SoundCloudSource internal constructor(
         throw SourceException(requestFailedMessage(), e)
     }
 
-    private suspend fun resolveProgressiveUrl(lookupUrl: String): String? = try {
-        val response = fetchJsonWithClientId { clientId -> withClientId(lookupUrl, clientId) }
+    private suspend fun resolveProgressiveUrl(
+        lookupUrl: String,
+        trackAuthorization: String?,
+    ): String? = try {
+        val response = fetchJsonWithClientId { clientId -> withClientId(lookupUrl, clientId, trackAuthorization) }
         response.stringValue("url")?.takeIf(::isSoundCloudMediaUrl)
     } catch (e: NotFoundFailure) {
         throw e
@@ -572,12 +581,16 @@ class SoundCloudSource internal constructor(
     private suspend fun fetchJsonWithClientId(url: (String) -> String): JsonObject {
         repeat(2) { attempt ->
             val generation = configGeneration.get()
+            val usedClientId = clientId()
             try {
-                return fetchJson(url(clientId()))
+                return fetchJson(url(usedClientId))
             } catch (e: FetchFailure) {
                 if (attempt != 0 || config.clientId.isNotBlank() || e.statusCode !in setOf(401, 403)) throw e
                 synchronized(trackCacheLock) {
-                    if (configGeneration.get() == generation && config.clientId.isBlank()) {
+                    if (configGeneration.get() == generation &&
+                        config.clientId.isBlank() &&
+                        discoveredClientId == usedClientId
+                    ) {
                         discoveredClientId = null
                     }
                 }
@@ -595,30 +608,37 @@ class SoundCloudSource internal constructor(
     }
 
     private suspend fun clientId(): String {
-        val generation = configGeneration.get()
         val configured = config.clientId.trim()
         if (configured.isNotEmpty()) return configured
         discoveredClientId?.let { return it }
 
-        val discovered = withContext(Dispatchers.IO) {
-            val page = requestText("https://soundcloud.com") ?: throw FetchFailure("SoundCloud homepage not found")
-            val scripts = SCRIPT_PATTERN.findAll(page).map { it.value }.distinct().toList().takeLast(9).asReversed()
-            scripts.asSequence()
-                .mapNotNull { script ->
-                    val scriptHost = runCatching { URI(script).host?.lowercase() }.getOrNull()
-                    if (scriptHost == null || !isSoundCloudHost(scriptHost)) return@mapNotNull null
-                    val body = requestText(script) ?: return@mapNotNull null
-                    CLIENT_ID_PATTERN.find(body)?.groupValues?.getOrNull(1)
-                }
-                .firstOrNull()
-                ?: throw FetchFailure("SoundCloud client id not found")
-        }
-        synchronized(trackCacheLock) {
-            if (configGeneration.get() == generation && config.clientId.isBlank()) {
-                discoveredClientId = discovered
+        return clientIdMutex.withLock {
+            val lockedConfigured = config.clientId.trim()
+            if (lockedConfigured.isNotEmpty()) return@withLock lockedConfigured
+            discoveredClientId?.let { return@withLock it }
+
+            val generation = configGeneration.get()
+            val fetch = textFetcher ?: ::requestText
+            val discovered = withContext(Dispatchers.IO) {
+                val page = fetch("https://soundcloud.com") ?: throw FetchFailure("SoundCloud homepage not found")
+                val scripts = SCRIPT_PATTERN.findAll(page).map { it.value }.distinct().toList().takeLast(9).asReversed()
+                scripts.asSequence()
+                    .mapNotNull { script ->
+                        val scriptHost = runCatching { URI(script).host?.lowercase() }.getOrNull()
+                        if (scriptHost == null || !isSoundCloudHost(scriptHost)) return@mapNotNull null
+                        val body = fetch(script) ?: return@mapNotNull null
+                        CLIENT_ID_PATTERN.find(body)?.groupValues?.getOrNull(1)
+                    }
+                    .firstOrNull()
+                    ?: throw FetchFailure("SoundCloud client id not found")
             }
+            synchronized(trackCacheLock) {
+                if (configGeneration.get() == generation && config.clientId.isBlank()) {
+                    discoveredClientId = discovered
+                }
+            }
+            discovered
         }
-        return discovered
     }
 
     private fun requestText(url: String): String? {
@@ -673,10 +693,22 @@ class SoundCloudSource internal constructor(
             encode(it.key) + "=" + encode(it.value)
         }
 
-    private fun withClientId(url: String, clientId: String): String {
+    private fun withClientId(
+        url: String,
+        clientId: String,
+        trackAuthorization: String? = null,
+    ): String {
         if (!isSoundCloudApiUrl(url)) throw FetchFailure("Untrusted SoundCloud lookup URL")
-        if (URI(url).rawQuery?.split('&')?.any { it.startsWith("client_id=") } == true) return url
-        return url + (if (url.contains("?")) "&" else "?") + "client_id=" + encode(clientId)
+        val existingParams = URI(url).rawQuery?.split('&').orEmpty()
+        var result = url
+        if (existingParams.none { it.startsWith("client_id=") }) {
+            result += (if (result.contains("?")) "&" else "?") + "client_id=" + encode(clientId)
+        }
+        val auth = trackAuthorization?.trim()?.takeIf(String::isNotEmpty)
+        if (auth != null && existingParams.none { it.startsWith("track_authorization=") }) {
+            result += (if (result.contains("?")) "&" else "?") + "track_authorization=" + encode(auth)
+        }
+        return result
     }
 
     private fun encode(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8)
