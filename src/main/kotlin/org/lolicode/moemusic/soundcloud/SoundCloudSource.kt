@@ -32,6 +32,7 @@ import org.lolicode.moemusic.api.model.SearchResult
 import org.lolicode.moemusic.api.model.SelectionEntry
 import org.lolicode.moemusic.api.model.SelectionEntryKind
 import org.lolicode.moemusic.api.model.TrackInfo
+import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.net.URI
 import java.net.URLEncoder
@@ -285,6 +286,8 @@ class SoundCloudSource internal constructor(
             size > TRACK_CACHE_MAX_ENTRIES
     }
 
+    private val logger = LoggerFactory.getLogger(SoundCloudSource::class.java)
+
     override val id: String = SoundCloudPlugin.SOURCE_ID
     override val displayName: LocalizedText = LocalizedText.key("source.soundcloud")
     override val supportsDeferredMetadataRefresh: Boolean = false
@@ -336,9 +339,11 @@ class SoundCloudSource internal constructor(
             UserResult.Success(SearchResult(entries, id, total))
         } catch (e: CancellationException) {
             throw e
-        } catch (_: SourceRateLimitException) {
+        } catch (e: SourceRateLimitException) {
+            logger.warn("SoundCloud search rate-limited (query='{}'): {}", text, e.cause?.message ?: e.message)
             UserResult.Error(rateLimitMessage())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logger.warn("SoundCloud search failed (query='{}'): {}", text, e.message)
             UserResult.Error(requestFailedMessage())
         }
     }
@@ -390,9 +395,11 @@ class SoundCloudSource internal constructor(
             throw e
         } catch (_: NotFoundFailure) {
             IdentifierResolutionResult.Blocked(trackNotFoundMessage())
-        } catch (_: SourceRateLimitException) {
+        } catch (e: SourceRateLimitException) {
+            logger.warn("SoundCloud resolveIdentifier rate-limited: {}", e.cause?.message ?: e.message)
             IdentifierResolutionResult.Blocked(rateLimitMessage())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logger.warn("SoundCloud resolveIdentifier failed: {}", e.message)
             IdentifierResolutionResult.Blocked(requestFailedMessage())
         }
     }
@@ -406,9 +413,11 @@ class SoundCloudSource internal constructor(
             throw e
         } catch (_: NotFoundFailure) {
             UserResult.Success(null)
-        } catch (_: SourceRateLimitException) {
+        } catch (e: SourceRateLimitException) {
+            logger.warn("SoundCloud getTrackInfo rate-limited for id='{}': {}", id, e.cause?.message ?: e.message)
             UserResult.Error(rateLimitMessage())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logger.warn("SoundCloud getTrackInfo failed for id='{}': {}", id, e.message)
             UserResult.Error(requestFailedMessage())
         }
     }
@@ -517,9 +526,11 @@ class SoundCloudSource internal constructor(
             throw e
         } catch (_: NotFoundFailure) {
             IdentifierResolutionResult.Blocked(trackNotFoundMessage())
-        } catch (_: SourceRateLimitException) {
+        } catch (e: SourceRateLimitException) {
+            logger.warn("SoundCloud resolveById rate-limited for id='{}': {}", trackId, e.cause?.message ?: e.message)
             IdentifierResolutionResult.Blocked(rateLimitMessage())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logger.warn("SoundCloud resolveById failed for id='{}': {}", trackId, e.message)
             IdentifierResolutionResult.Blocked(requestFailedMessage())
         }
 
@@ -676,7 +687,10 @@ class SoundCloudSource internal constructor(
         }
         if (response.statusCode() == 429) {
             response.body().close()
-            throw SourceRateLimitException()
+            // Log only host + path so client_id / track_authorization query parameters are never leaked.
+            throw SourceRateLimitException(
+                FetchFailure("SoundCloud HTTP 429 on ${uri.host}${uri.path}", statusCode = 429),
+            )
         }
         if (response.statusCode() !in 200..299) {
             response.body().close()
